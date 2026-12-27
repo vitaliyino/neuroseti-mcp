@@ -8,6 +8,7 @@ export interface NeurosetiClientOptions {
   apiKey?: string;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
+  timeoutMs?: number;
 }
 
 export interface ApiEnvelope<T = unknown> {

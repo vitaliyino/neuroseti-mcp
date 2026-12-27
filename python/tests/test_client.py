@@ -48,6 +48,26 @@ class TestNeurosetiDataSdk(unittest.TestCase):
         with self.assertRaises(ValueError):
             NeurosetiDataClient(api_key="")
 
+    def test_rejects_invalid_inn_and_bic_path_params(self):
+        called = []
+
+        def fake_opener(req, timeout=20):
+            called.append(req.full_url)
+            return FakeResponse(b'{"ok":true}')
+
+        client = NeurosetiDataClient(api_key="nsr_" + "A" * 40, opener=fake_opener)
+        for bad_inn in ("12345", "../7705552444", "7705552444/extra"):
+            with self.assertRaises(ValueError):
+                client.get_company_by_inn(bad_inn)
+            with self.assertRaises(ValueError):
+                client.check_contractor(bad_inn)
+            with self.assertRaises(ValueError):
+                client.check_counterparty_360(bad_inn)
+        for bad_bic in ("12345", "../044525225"):
+            with self.assertRaises(ValueError):
+                client.lookup_bic(bad_bic)
+        self.assertEqual(called, [])
+
 
 if __name__ == "__main__":
     unittest.main()

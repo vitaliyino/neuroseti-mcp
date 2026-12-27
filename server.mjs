@@ -35,6 +35,15 @@ import readline from 'node:readline';
 const PROTOCOL_VERSION = '2025-03-26';
 const SERVER_VERSION = '0.9.0';
 const KEY_PATTERN = /^nsr_[0-9A-Za-z]{40}$/;
+export const MAX_BODY_BYTES = 256 * 1024;
+export const DEFAULT_UPSTREAM_TIMEOUT_MS = 15_000;
+export const DEFAULT_CHAT_TIMEOUT_MS = 60_000;
+
+const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+const INN_PATTERN = /^(?:\d{10}|\d{12})$/;
+const BIC_PATTERN = /^\d{9}$/;
+const OKVED_CODE_PATTERN = /^\d{2}(?:\.\d{1,2}){0,2}$/;
+const ICD10_CODE_PATTERN = /^[A-Za-z]\d{2}(?:\.[A-Za-z0-9]{1,3})?$/;
 
 const DEFAULT_API_BASE = (process.env.NEUROSETI_API_BASE || 'https://api.neuroseti.ru/v1').replace(/\/+$/, '');
 
@@ -416,6 +425,117 @@ export const TOOL_DEFINITIONS = [
   },
 ];
 
+function validateModelId(value) {
+  const id = String(value ?? '').trim();
+  if (!id || id.includes('..') || !MODEL_ID_PATTERN.test(id)) {
+    throw new Error('Некорректный формат id модели.');
+  }
+  return id;
+}
+
+function validateInn(value, fieldName = 'inn') {
+  const inn = String(value ?? '').trim();
+  if (!INN_PATTERN.test(inn)) {
+    throw new Error(`Некорректный формат ${fieldName}: ожидается 10 или 12 цифр.`);
+  }
+  return inn;
+}
+
+function validateBic(value) {
+  const bic = String(value ?? '').trim();
+  if (!BIC_PATTERN.test(bic)) {
+    throw new Error('Некорректный формат bic: ожидается 9 цифр.');
+  }
+  return bic;
+}
+
+function validateOkvedCode(value) {
+  const code = String(value ?? '').trim();
+  if (!OKVED_CODE_PATTERN.test(code)) {
+    throw new Error('Некорректный формат кода ОКВЭД-2.');
+  }
+  return code;
+}
+
+function validateIcd10Code(value) {
+  const code = String(value ?? '').trim();
+  if (!ICD10_CODE_PATTERN.test(code)) {
+    throw new Error('Некорректный формат кода МКБ-10.');
+  }
+  return code;
+}
+
+function readRequestBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        settled = true;
+        cleanup();
+        req.pause();
+        chunks.length = 0;
+        const err = new Error(`Payload Too Large (limit ${maxBytes} bytes)`);
+        err.code = 'PAYLOAD_TOO_LARGE';
+        reject(err);
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, totalBytes));
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+  });
+}
+
+function sendPayloadTooLarge(req, res, maxBodyBytes) {
+  req.pause();
+  req.on('error', () => {});
+  const killer = setTimeout(() => {
+    if (!req.destroyed) req.destroy();
+  }, 250);
+  killer.unref();
+  req.socket?.once('close', () => clearTimeout(killer));
+
+  res.writeHead(413, {
+    'content-type': 'application/json; charset=utf-8',
+    connection: 'close',
+  });
+  res.end(
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32000, message: `Payload Too Large (limit ${maxBodyBytes} bytes)` },
+    }),
+  );
+}
+
 function buildQuery(params) {
   const sp = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -426,7 +546,14 @@ function buildQuery(params) {
   return qs ? `?${qs}` : '';
 }
 
-async function fetchUpstreamJson({ apiBase, apiKey, path, toolName = '', fetchImpl = fetch }) {
+async function fetchUpstreamJson({
+  apiBase,
+  apiKey,
+  path,
+  toolName = '',
+  fetchImpl = fetch,
+  timeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS,
+}) {
   if (!apiKey) throw new Error('Не передан ключ nsr_... в Authorization: Bearer.');
   const res = await fetchImpl(`${apiBase}${path}`, {
     headers: {
@@ -434,6 +561,7 @@ async function fetchUpstreamJson({ apiBase, apiKey, path, toolName = '', fetchIm
       'X-Neuroseti-Client': `mcp-v${SERVER_VERSION}`,
       ...(toolName ? { 'X-Mcp-Tool': toolName } : {}),
     },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
   if (!res.ok) {
@@ -442,7 +570,15 @@ async function fetchUpstreamJson({ apiBase, apiKey, path, toolName = '', fetchIm
   return text;
 }
 
-async function postUpstreamJson({ apiBase, apiKey, path, body, toolName = '', fetchImpl = fetch }) {
+async function postUpstreamJson({
+  apiBase,
+  apiKey,
+  path,
+  body,
+  toolName = '',
+  fetchImpl = fetch,
+  timeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS,
+}) {
   if (!apiKey) throw new Error('Не передан ключ nsr_... в Authorization: Bearer.');
   const res = await fetchImpl(`${apiBase}${path}`, {
     method: 'POST',
@@ -453,6 +589,7 @@ async function postUpstreamJson({ apiBase, apiKey, path, body, toolName = '', fe
       ...(toolName ? { 'X-Mcp-Tool': toolName } : {}),
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
   if (!res.ok) {
@@ -461,7 +598,16 @@ async function postUpstreamJson({ apiBase, apiKey, path, body, toolName = '', fe
   return text;
 }
 
-async function callUpstreamChat({ apiBase, apiKey, model, prompt, system, temperature, fetchImpl = fetch }) {
+async function callUpstreamChat({
+  apiBase,
+  apiKey,
+  model,
+  prompt,
+  system,
+  temperature,
+  fetchImpl = fetch,
+  timeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
+}) {
   const messages = [];
   if (system) messages.push({ role: 'system', content: system });
   messages.push({ role: 'user', content: prompt });
@@ -477,6 +623,7 @@ async function callUpstreamChat({ apiBase, apiKey, model, prompt, system, temper
       messages,
       ...(typeof temperature === 'number' ? { temperature } : {}),
     }),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const latencyMs = Date.now() - t0;
   const text = await res.text();
@@ -630,7 +777,16 @@ function buildPromptMessages(name, args = {}) {
   return null;
 }
 
-export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE, fetchImpl = fetch }) {
+export async function handleRpcMessage(
+  msg,
+  {
+    apiKey,
+    apiBase = DEFAULT_API_BASE,
+    fetchImpl = fetch,
+    upstreamTimeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS,
+    chatTimeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
+  },
+) {
   const { id, method, params } = msg;
   if (method === 'notifications/initialized') return null;
 
@@ -675,7 +831,10 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
       return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown resource URI: ${uri}` } };
     }
     try {
-      const res = await fetchImpl(target.url, { headers: { 'User-Agent': `neuroseti-mcp/${SERVER_VERSION}` } });
+      const res = await fetchImpl(target.url, {
+        headers: { 'User-Agent': `neuroseti-mcp/${SERVER_VERSION}` },
+        signal: AbortSignal.timeout(upstreamTimeoutMs),
+      });
       const text = await res.text();
       if (!res.ok) throw new Error(`Resource HTTP ${res.status}`);
       return { jsonrpc: '2.0', id, result: { contents: [{ uri, mimeType: target.mimeType, text }] } };
@@ -691,7 +850,12 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
   if (method === 'tools/call') {
     const name = params?.name;
     const args = params?.arguments || {};
-    const callUpstreamJson = (opts) => fetchUpstreamJson({ ...opts, toolName: opts.toolName || String(name || '') });
+    const callUpstreamJson = (opts) =>
+      fetchUpstreamJson({
+        ...opts,
+        toolName: opts.toolName || String(name || ''),
+        timeoutMs: opts.timeoutMs ?? upstreamTimeoutMs,
+      });
 
     try {
       if (name === 'list_models') {
@@ -709,10 +873,11 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
 
       if (name === 'get_model_info') {
         if (!args.id) throw new Error('Укажите обязательный параметр id модели.');
+        const modelId = validateModelId(args.id);
         const text = await callUpstreamJson({
           apiBase,
           apiKey,
-          path: `/data/models/${encodeURIComponent(String(args.id))}`,
+          path: `/data/models/${encodeURIComponent(modelId)}`,
           fetchImpl,
         });
         return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } };
@@ -739,6 +904,7 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
           system: args.system,
           temperature: args.temperature,
           fetchImpl,
+          timeoutMs: chatTimeoutMs,
         });
         return {
           jsonrpc: '2.0',
@@ -753,10 +919,12 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
         if (list.length < 2) throw new Error('Передайте от 2 до 4 моделей в массиве models.');
         const settled = await Promise.all(
           list.map((model) =>
-            callUpstreamChat({ apiBase, apiKey, model, prompt: args.prompt, fetchImpl }).catch((err) => ({
-              model,
-              error: err.message,
-            })),
+            callUpstreamChat({ apiBase, apiKey, model, prompt: args.prompt, fetchImpl, timeoutMs: chatTimeoutMs }).catch(
+              (err) => ({
+                model,
+                error: err.message,
+              }),
+            ),
           ),
         );
         return {
@@ -825,7 +993,7 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
 
       if (name === 'ru_bic_lookup') {
         const path = args.bic
-          ? `/data/ru/cbr/bic/${encodeURIComponent(String(args.bic))}`
+          ? `/data/ru/cbr/bic/${encodeURIComponent(validateBic(args.bic))}`
           : `/data/ru/cbr/bic${buildQuery({ q: args.q })}`;
         const text = await callUpstreamJson({ apiBase, apiKey, path, fetchImpl });
         return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } };
@@ -833,7 +1001,7 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
 
       if (name === 'ru_okved_search') {
         const path = args.code
-          ? `/data/ru/okved/${encodeURIComponent(String(args.code))}`
+          ? `/data/ru/okved/${encodeURIComponent(validateOkvedCode(args.code))}`
           : `/data/ru/okved/search${buildQuery({ q: args.q, section: args.section })}`;
         const text = await callUpstreamJson({ apiBase, apiKey, path, fetchImpl });
         return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } };
@@ -853,10 +1021,11 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
 
       if (name === 'ru_company_by_inn') {
         if (!args.inn) throw new Error('Укажите обязательный параметр inn.');
+        const inn = validateInn(args.inn);
         const text = await callUpstreamJson({
           apiBase,
           apiKey,
-          path: `/data/ru/company/${encodeURIComponent(String(args.inn))}`,
+          path: `/data/ru/company/${encodeURIComponent(inn)}`,
           fetchImpl,
         });
         return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } };
@@ -882,7 +1051,7 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
 
       if (name === 'med_icd10_search') {
         const path = args.code
-          ? `/data/med/icd10/${encodeURIComponent(String(args.code))}`
+          ? `/data/med/icd10/${encodeURIComponent(validateIcd10Code(args.code))}`
           : `/data/med/icd10/search${buildQuery({ q: args.q })}`;
         const text = await callUpstreamJson({ apiBase, apiKey, path, fetchImpl });
         return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } };
@@ -913,10 +1082,11 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
 
       if (name === 'construction_contractor_check') {
         if (!args.inn) throw new Error('Укажите обязательный параметр inn.');
+        const inn = validateInn(args.inn);
         const text = await callUpstreamJson({
           apiBase,
           apiKey,
-          path: `/data/construction/contractor/${encodeURIComponent(String(args.inn))}`,
+          path: `/data/construction/contractor/${encodeURIComponent(inn)}`,
           fetchImpl,
         });
         return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } };
@@ -927,7 +1097,8 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
         let path;
         if (mode === 'developer') {
           if (!args.developer_inn) throw new Error('Для mode=developer укажите developer_inn.');
-          path = `/data/real-estate/developers/${encodeURIComponent(String(args.developer_inn))}`;
+          const developerInn = validateInn(args.developer_inn, 'developer_inn');
+          path = `/data/real-estate/developers/${encodeURIComponent(developerInn)}`;
         } else if (mode === 'houses') {
           path = `/data/real-estate/houses/search${buildQuery({ q: args.q, region: args.region, city: args.city })}`;
         } else {
@@ -969,10 +1140,11 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
 
       if (name === 'ru_counterparty_360') {
         if (!args.inn) throw new Error('Укажите обязательный параметр inn.');
+        const inn = validateInn(args.inn);
         const text = await callUpstreamJson({
           apiBase,
           apiKey,
-          path: `/data/ru/counterparty/${encodeURIComponent(String(args.inn))}`,
+          path: `/data/ru/counterparty/${encodeURIComponent(inn)}`,
           toolName: name,
           fetchImpl,
         });
@@ -984,13 +1156,15 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
         if (inns.length === 0 || inns.length > 10) {
           throw new Error('Передайте массив inns от 1 до 10 ИНН РФ.');
         }
+        const validatedInns = inns.map((inn) => validateInn(inn, 'inns[]'));
         const text = await postUpstreamJson({
           apiBase,
           apiKey,
           path: '/data/ru/counterparty/batch',
-          body: { inns, live_sro: Boolean(args.live_sro) },
+          body: { inns: validatedInns, live_sro: Boolean(args.live_sro) },
           toolName: name,
           fetchImpl,
+          timeoutMs: upstreamTimeoutMs,
         });
         return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } };
       }
@@ -1017,7 +1191,14 @@ export async function handleRpcMessage(msg, { apiKey, apiBase = DEFAULT_API_BASE
   return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
 }
 
-export function createMcpHttpServer({ apiBase = DEFAULT_API_BASE, requireKeyFormat = true, fetchImpl = fetch } = {}) {
+export function createMcpHttpServer({
+  apiBase = DEFAULT_API_BASE,
+  requireKeyFormat = true,
+  fetchImpl = fetch,
+  maxBodyBytes = MAX_BODY_BYTES,
+  upstreamTimeoutMs = DEFAULT_UPSTREAM_TIMEOUT_MS,
+  chatTimeoutMs = DEFAULT_CHAT_TIMEOUT_MS,
+} = {}) {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1');
 
@@ -1075,18 +1256,40 @@ export function createMcpHttpServer({ apiBase = DEFAULT_API_BASE, requireKeyForm
         return;
       }
 
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
+      const contentLengthHeader = req.headers['content-length'];
+      if (contentLengthHeader !== undefined) {
+        const contentLength = Number(contentLengthHeader);
+        if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) {
+          sendPayloadTooLarge(req, res, maxBodyBytes);
+          return;
+        }
+      }
+
+      let rawBody;
+      try {
+        rawBody = await readRequestBody(req, maxBodyBytes);
+      } catch (err) {
+        if (err?.code === 'PAYLOAD_TOO_LARGE') {
+          sendPayloadTooLarge(req, res, maxBodyBytes);
+          return;
+        }
+        if (!res.writableEnded) {
+          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Request stream error' } }));
+        }
+        return;
+      }
+
       let payload;
       try {
-        payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        payload = JSON.parse(rawBody.toString('utf8'));
       } catch {
         res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
         return;
       }
 
-      const reply = await handleRpcMessage(payload, { apiKey, apiBase, fetchImpl });
+      const reply = await handleRpcMessage(payload, { apiKey, apiBase, fetchImpl, upstreamTimeoutMs, chatTimeoutMs });
       if (reply === null) {
         res.writeHead(202);
         res.end();

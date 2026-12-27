@@ -4,10 +4,28 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Callable
+
+_INN_RE = re.compile(r"^(?:\d{10}|\d{12})$")
+_BIC_RE = re.compile(r"^\d{9}$")
+
+
+def _validate_inn(inn: str) -> str:
+    clean = str(inn).strip()
+    if not _INN_RE.match(clean):
+        raise ValueError("Invalid INN: expected 10 or 12 digits.")
+    return clean
+
+
+def _validate_bic(bic: str) -> str:
+    clean = str(bic).strip()
+    if not _BIC_RE.match(clean):
+        raise ValueError("Invalid BIC: expected 9 digits.")
+    return clean
 
 
 class NeurosetiDataError(RuntimeError):
@@ -89,7 +107,7 @@ class NeurosetiDataClient:
         return self._get("/tg/search", {"q": q, "days": days, "exclude_ads": exclude_ads, "limit": limit})
 
     def get_company_by_inn(self, inn: str) -> dict[str, Any]:
-        return self._get(f"/ru/company/{urllib.parse.quote(inn.strip())}")
+        return self._get(f"/ru/company/{urllib.parse.quote(_validate_inn(inn), safe='')}")
 
     def get_cbr_rates(self, date: str | None = None) -> dict[str, Any]:
         return self._get("/ru/cbr/rates", {"date": date})
@@ -98,7 +116,7 @@ class NeurosetiDataClient:
         return self._get("/ru/finance/penalty", {"amount": amount, "from": date_from, "to": date_to, "mode": mode})
 
     def lookup_bic(self, bic: str) -> dict[str, Any]:
-        return self._get(f"/ru/cbr/bic/{urllib.parse.quote(bic.strip())}")
+        return self._get(f"/ru/cbr/bic/{urllib.parse.quote(_validate_bic(bic), safe='')}")
 
     def add_workdays(self, date: str, days: int) -> dict[str, Any]:
         return self._get("/ru/calendar/add-workdays", {"date": date, "days": days})
@@ -125,7 +143,7 @@ class NeurosetiDataClient:
         return self._get("/ecom/tnved/search", {"q": q})
 
     def check_contractor(self, inn: str) -> dict[str, Any]:
-        return self._get(f"/construction/contractor/{urllib.parse.quote(inn.strip())}")
+        return self._get(f"/construction/contractor/{urllib.parse.quote(_validate_inn(inn), safe='')}")
 
     def calc_mortgage(self, price: float, down_payment: float = 0, years: int = 20, rate: float | None = None) -> dict[str, Any]:
         return self._get("/real-estate/mortgage-calc", {"price": price, "down_payment": down_payment, "years": years, "rate": rate})
@@ -137,7 +155,7 @@ class NeurosetiDataClient:
         return self._get("/market/freelance-vs-api", {"task": task})
 
     def check_counterparty_360(self, inn: str) -> dict[str, Any]:
-        return self._get(f"/ru/counterparty/{urllib.parse.quote(inn.strip())}")
+        return self._get(f"/ru/counterparty/{urllib.parse.quote(_validate_inn(inn), safe='')}")
 
     def check_counterparty_batch(self, inns: list[str], live_sro: bool = False) -> dict[str, Any]:
         return self._post("/ru/counterparty/batch", {"inns": inns, "live_sro": bool(live_sro)})

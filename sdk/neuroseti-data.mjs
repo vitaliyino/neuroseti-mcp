@@ -12,8 +12,28 @@ export class NeurosetiDataError extends Error {
   }
 }
 
+const DEFAULT_TIMEOUT_MS = 15_000;
+const INN_PATTERN = /^(?:\d{10}|\d{12})$/;
+const BIC_PATTERN = /^\d{9}$/;
+
+function validateInn(inn) {
+  const clean = String(inn ?? '').trim();
+  if (!INN_PATTERN.test(clean)) {
+    throw new Error('Invalid INN: expected 10 or 12 digits.');
+  }
+  return clean;
+}
+
+function validateBic(bic) {
+  const clean = String(bic ?? '').trim();
+  if (!BIC_PATTERN.test(clean)) {
+    throw new Error('Invalid BIC: expected 9 digits.');
+  }
+  return clean;
+}
+
 export class NeurosetiDataClient {
-  constructor({ apiKey, baseUrl = 'https://api.neuroseti.ru/v1/data', fetchImpl = fetch } = {}) {
+  constructor({ apiKey, baseUrl = 'https://api.neuroseti.ru/v1/data', fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     const key = String(apiKey || (typeof process !== 'undefined' ? process.env?.NEUROSETI_API_KEY : '') || '').trim();
     if (!key) {
       throw new Error('Pass { apiKey: "nsr_..." } or set NEUROSETI_API_KEY environment variable.');
@@ -21,6 +41,7 @@ export class NeurosetiDataClient {
     this.apiKey = key;
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
     this.fetchImpl = fetchImpl;
+    this.timeoutMs = timeoutMs;
   }
 
   async _get(path, params) {
@@ -39,6 +60,7 @@ export class NeurosetiDataClient {
         Accept: 'application/json',
         'User-Agent': 'neuroseti-data-js/0.7.0',
       },
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
     return this._parseResponse(res);
   }
@@ -54,6 +76,7 @@ export class NeurosetiDataClient {
         'User-Agent': 'neuroseti-data-js/0.7.0',
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
     return this._parseResponse(res);
   }
@@ -81,7 +104,7 @@ export class NeurosetiDataClient {
   }
 
   getCompanyByInn(inn) {
-    return this._get(`/ru/company/${encodeURIComponent(String(inn).trim())}`);
+    return this._get(`/ru/company/${encodeURIComponent(validateInn(inn))}`);
   }
 
   getCbrRates(date) {
@@ -93,7 +116,7 @@ export class NeurosetiDataClient {
   }
 
   lookupBic(bic) {
-    return this._get(`/ru/cbr/bic/${encodeURIComponent(String(bic).trim())}`);
+    return this._get(`/ru/cbr/bic/${encodeURIComponent(validateBic(bic))}`);
   }
 
   addWorkdays({ date, days }) {
@@ -125,7 +148,7 @@ export class NeurosetiDataClient {
   }
 
   checkContractor(inn) {
-    return this._get(`/construction/contractor/${encodeURIComponent(String(inn).trim())}`);
+    return this._get(`/construction/contractor/${encodeURIComponent(validateInn(inn))}`);
   }
 
   calcMortgage({ price, downPayment = 0, years = 20, rate, mode = 'annuity' }) {
@@ -141,7 +164,7 @@ export class NeurosetiDataClient {
   }
 
   checkCounterparty360(inn) {
-    return this._get(`/ru/counterparty/${encodeURIComponent(String(inn).trim())}`);
+    return this._get(`/ru/counterparty/${encodeURIComponent(validateInn(inn))}`);
   }
 
   checkCounterpartyBatch(inns, { liveSro = false } = {}) {

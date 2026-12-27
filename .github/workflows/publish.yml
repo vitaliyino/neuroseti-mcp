@@ -9,6 +9,8 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -25,6 +27,7 @@ jobs:
   publish-npm:
     needs: verify
     runs-on: ubuntu-latest
+    environment: npm
     permissions:
       id-token: write
       contents: read
@@ -42,11 +45,15 @@ jobs:
   publish-pypi:
     needs: verify
     runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # Next step after configuring PyPI Trusted Publisher: switch to pypa/gh-action-pypi-publish with id-token: write
       - name: Build and publish neuroseti-data to PyPI
         env:
           TWINE_USERNAME: __token__

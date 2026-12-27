@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import test from 'node:test';
 import { createMcpHttpServer, TOOL_DEFINITIONS } from './server.mjs';
 
@@ -284,6 +285,202 @@ test('MCP v0.8.0 health, auth rejection, 31 tools, 5 prompts, 3 resources and fa
       })
     ).json();
     assert.equal(badRes.error.code, -32602);
+  } finally {
+    server.close();
+  }
+});
+
+test('POST /mcp enforces 256 KiB body limit (Content-Length & chunked stream) returning 413', async () => {
+  let fetchCalled = false;
+  const server = createMcpHttpServer({
+    apiBase: 'http://mock/api/v1',
+    fetchImpl: async () => {
+      fetchCalled = true;
+      return new Response('{}', { status: 200 });
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Oversized body with Content-Length header (> 256 KiB)
+    const oversizedPayload = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'ask_model', arguments: { model: 'gpt-6.2-sol', prompt: 'x'.repeat(260 * 1024) } },
+    });
+    assert.ok(Buffer.byteLength(oversizedPayload, 'utf8') > 256 * 1024);
+
+    const res1 = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${VALID_KEY}`,
+        'content-type': 'application/json',
+      },
+      body: oversizedPayload,
+    });
+    assert.equal(res1.status, 413);
+    const body1 = await res1.json();
+    assert.match(body1.error.message, /Payload Too Large/i);
+    assert.equal(fetchCalled, false);
+
+    // 2. Oversized chunked streaming request without Content-Length header:
+    //    server must respond 413 and abort immediately once > 256 KiB (well before all 10 chunks).
+    const chunkedResult = await new Promise((resolve, reject) => {
+      let written = 0;
+      let timer = null;
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/mcp',
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${VALID_KEY}`,
+            'content-type': 'application/json',
+            'transfer-encoding': 'chunked',
+          },
+        },
+        (res) => {
+          if (timer) clearInterval(timer);
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            req.destroy();
+            resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), written });
+          });
+        },
+      );
+      req.on('error', (err) => {
+        if (timer) clearInterval(timer);
+        if (err.code === 'ECONNRESET' || err.code === 'EPIPE') return;
+        reject(err);
+      });
+
+      const chunk = Buffer.alloc(64 * 1024, 0x61);
+      timer = setInterval(() => {
+        if (req.destroyed || written >= 10) {
+          clearInterval(timer);
+          if (!req.destroyed) req.end();
+          return;
+        }
+        written += 1;
+        req.write(chunk);
+      }, 10);
+    });
+
+    assert.equal(chunkedResult.status, 413);
+    assert.ok(chunkedResult.written <= 6, `Expected early abort around 5 chunks, wrote ${chunkedResult.written}`);
+    assert.equal(fetchCalled, false);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
+test('Outbound fetch calls attach AbortSignal timeout and abort hanging upstream', async () => {
+  const seenSignals = [];
+  const server = createMcpHttpServer({
+    apiBase: 'http://mock/api/v1',
+    upstreamTimeoutMs: 60,
+    fetchImpl: async (url, init) => {
+      seenSignals.push({ url: String(url), signal: init?.signal });
+      if (String(url).includes('/data/quota')) {
+        return await new Promise((_, reject) => {
+          if (init?.signal) {
+            init.signal.addEventListener('abort', () => reject(init.signal.reason || new Error('Aborted')));
+          }
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const okRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${VALID_KEY}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'list_models', arguments: {} },
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    assert.ok(seenSignals[0].signal instanceof AbortSignal, 'fetch must receive an AbortSignal');
+
+    const timeoutRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${VALID_KEY}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'get_data_quota', arguments: {} },
+      }),
+    });
+    const timeoutJson = await timeoutRes.json();
+    assert.equal(timeoutJson.result.isError, true);
+    assert.equal(seenSignals[1].signal.aborted, true);
+  } finally {
+    server.close();
+  }
+});
+
+test('Path parameters (id, inn, bic, okved, icd10) reject invalid/traversal values before fetch', async () => {
+  const fetchedUrls = [];
+  const server = createMcpHttpServer({
+    apiBase: 'http://mock/api/v1',
+    fetchImpl: async (url) => {
+      fetchedUrls.push(String(url));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  const invalidCalls = [
+    ['get_model_info', { id: '../../admin' }],
+    ['get_model_info', { id: 'gpt-6/../../secret' }],
+    ['ru_bic_lookup', { bic: '12345' }],
+    ['ru_bic_lookup', { bic: '../044525225' }],
+    ['ru_okved_search', { code: '../62.01' }],
+    ['ru_company_by_inn', { inn: '12345' }],
+    ['ru_company_by_inn', { inn: '../7705552444' }],
+    ['med_icd10_search', { code: '../../etc/passwd' }],
+    ['construction_contractor_check', { inn: '7705552444?evil=1' }],
+    ['real_estate_search', { mode: 'developer', developer_inn: '../7707083893' }],
+    ['ru_counterparty_360', { inn: 'not-an-inn' }],
+    ['ru_counterparty_batch', { inns: ['7705552444', '../bad'] }],
+  ];
+
+  try {
+    let id = 200;
+    for (const [name, args] of invalidCalls) {
+      const res = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${VALID_KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: id++,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+      });
+      const json = await res.json();
+      assert.equal(json.result.isError, true, `Expected ${name}(${JSON.stringify(args)}) to fail validation`);
+    }
+    assert.equal(fetchedUrls.length, 0, `Invalid params must never trigger upstream fetch, got: ${fetchedUrls.join(', ')}`);
   } finally {
     server.close();
   }
